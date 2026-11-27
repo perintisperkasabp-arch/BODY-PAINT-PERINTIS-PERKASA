@@ -799,6 +799,7 @@ function stageFilled(idx, v){
   const stage = STAGE_DEFS[idx];
   if(idx===0) return true;
   if(stage.key==='billing') return v.status_bayar==='Lunas' || !!v.billing_mulai;
+  if(stage.key==='produksi') return !!(v.tanggal_masuk_asuransi || v.tanggal_masuk_cash);   // unit Cash memakai Tanggal Masuk (Cash)
   if(stage.finishField){
     if(!v[stage.finishField]) return false;
     // Pos ber-checklist QC: hijau hanya bila checklist LENGKAP (semua item terisi, tanpa Not OK,
@@ -1975,9 +1976,27 @@ function renderTable(list){
   </div>`;
 }
 
+function renderSaveWarnings(){
+  if(STATE.demoMode) return '';
+  let out = '';
+  const nUnsaved = Object.keys(STATE.unsaved||{}).reduce(function(a,vid){ return a + Object.keys(STATE.unsaved[vid]).length; }, 0) + Object.keys(STATE.unsavedAdds||{}).length;
+  if(nUnsaved>0 && STATE.pendingWrites===0){
+    out += `<div role="alert" style="background:var(--warn-soft,#fff3d6);border:1px solid var(--warn,#b7791f);color:var(--warn-ink,#7a4b00);border-radius:12px;padding:10px 16px;margin-bottom:12px;font-size:13px;line-height:1.5;">
+      <b>⏳ ${nUnsaved} isian belum tersimpan ke Google Sheets.</b> Data TETAP tampil di layar dan dikirim ulang otomatis tiap beberapa detik. Jangan tutup / muat ulang halaman sampai peringatan ini hilang.
+    </div>`;
+  }
+  const dropped = Object.keys(STATE.droppedKeys||{});
+  if(dropped.length){
+    out += `<div role="alert" style="background:var(--bad-soft,#fde8e8);border:1px solid var(--bad);color:var(--bad);border-radius:12px;padding:10px 16px;margin-bottom:12px;font-size:13px;line-height:1.5;">
+      <b>⚠ ${dropped.length} kolom TIDAK tersimpan permanen di Google Sheets</b> (backend belum mengenalinya): <code>${esc(dropped.slice(0,6).join(', '))}${dropped.length>6?' …':''}</code>. Isian hanya tampil selama halaman ini terbuka. Tempel <code>Code.gs</code> terbaru lalu <b>Deploy → Manage deployments → ✎ → Version: New version</b>.
+    </div>`;
+  }
+  return out;
+}
+
 function renderBackendWarning(){
-  if(STATE.demoMode || !STATE.backendOutdated) return '';
-  return `<div role="alert" style="background:var(--bad-soft,#fde8e8);border:1px solid var(--bad);color:var(--bad);border-radius:12px;padding:12px 16px;margin-bottom:16px;font-size:13px;line-height:1.5;">
+  if(STATE.demoMode || !STATE.backendOutdated) return renderSaveWarnings();
+  return renderSaveWarnings() + `<div role="alert" style="background:var(--bad-soft,#fde8e8);border:1px solid var(--bad);color:var(--bad);border-radius:12px;padding:12px 16px;margin-bottom:16px;font-size:13px;line-height:1.5;">
     <b>⚠ Backend Google Sheets belum diperbarui.</b> Kolom-kolom baru (mis. <i>Tanggal &amp; Jam Improve</i>, <i>Checklist QC</i>, <i>Jenis Pekerjaan</i>, <i>Sumber Part</i>, ADD SPK, Reminder SPK ke-2/3, Akurasi QC) <b>tidak tersimpan</b> sehingga isiannya akan hilang lagi setelah sinkron.
     Perbaikan: buka Google Apps Script → tempel <code>Code.gs</code> terbaru → <b>Deploy → Manage deployments → ✎ (edit) → Version: New version → Deploy</b>.
   </div>`;
@@ -2340,6 +2359,107 @@ function apiPost(body){
   }).then(r=>r.json());
 }
 
+/* =========================================================================
+   PENYIMPANAN AMAN (antrean berurutan, anti-timpa saat sinkronisasi, retry)
+   Masalah yang diperbaiki: isian "hilang sendiri" / kosong saat pos dibuka lagi karena
+   (1) polling 8 detik membawa data LAMA dari Sheet dan menimpa isian yang baru diketik selama
+       simpan masih berjalan; (2) beberapa simpan berjalan paralel sehingga "update" bisa tiba
+       sebelum "add" kendaraan baru selesai (gagal: id tidak ditemukan) atau dua simpan field yang
+       sama selesai terbalik urutan; (3) simpan gagal (jaringan/Apps Script) lalu data lokal dibuang
+       oleh polling berikutnya; (4) Code.gs lama membuang kolom yang tidak dikenal.
+   ========================================================================= */
+STATE.pendingWrites = 0;          // jumlah penulisan yang masih antre / berjalan
+STATE.lastWriteSettledAt = 0;     // kapan penulisan terakhir selesai (ms)
+STATE.unsaved = {};               // {vid:{key:val}} simpan yang GAGAL — dicoba ulang otomatis
+STATE.unsavedAdds = {};           // {id:data} kendaraan baru yang GAGAL ditambahkan — dicoba ulang
+STATE.localOnly = {};             // {vid:{key:val}} nilai yang tidak dikenal backend lama (hanya di layar)
+STATE.recentSaved = {};           // {vid:{key:true}} baru saja berhasil disimpan, diverifikasi saat sinkron
+let _writeChain = Promise.resolve();
+function queueWrite(body){
+  STATE.pendingWrites++;
+  const p = _writeChain.then(function(){ return apiPost(body); });
+  _writeChain = p.then(function(){}, function(){});
+  return p.then(function(res){
+    STATE.pendingWrites--; STATE.lastWriteSettledAt = Date.now(); return res;
+  }, function(err){
+    STATE.pendingWrites--; STATE.lastWriteSettledAt = Date.now(); throw err;
+  });
+}
+function mergePatchInto(map, vid, patch){
+  map[vid] = Object.assign({}, map[vid]||{}, patch);
+}
+function persistPatch(vid, patch, isRetry){
+  return queueWrite({action:'update', id:vid, patch:patch}).then(function(res){
+    if(!res || res.ok===false) throw new Error(res && res.error || 'Respons API tidak valid');
+    // sukses: buang dari daftar gagal (hanya key yang nilainya masih sama) & tandai untuk diverifikasi
+    const u = STATE.unsaved[vid];
+    if(u){
+      Object.keys(patch).forEach(function(k){ if(u[k]===patch[k]) delete u[k]; });
+      if(!Object.keys(u).length) delete STATE.unsaved[vid];
+    }
+    STATE.recentSaved[vid] = Object.assign(STATE.recentSaved[vid]||{}, Object.keys(patch).reduce(function(a,k){ a[k]=true; return a; }, {}));
+    if(res.ignored && res.ignored.length){
+      res.ignored.forEach(function(k){ if(patch[k]!==undefined){ STATE.localOnly[vid] = STATE.localOnly[vid]||{}; STATE.localOnly[vid][k] = patch[k]; } });
+      STATE.droppedKeys = STATE.droppedKeys||{}; res.ignored.forEach(function(k){ STATE.droppedKeys[k]=true; });
+      scheduleRender();
+    }
+    return res;
+  }).catch(function(err){
+    mergePatchInto(STATE.unsaved, vid, patch);       // simpan di memori, coba lagi otomatis
+    if(!isRetry) toast('Gagal menyimpan ke Google Sheets: '+(err&&err.message||'tidak diketahui')+' — isian TETAP ditampilkan & akan dicoba lagi otomatis.', 6000);
+    scheduleRender();
+  });
+}
+function persistAdd(data, isRetry){
+  return queueWrite({action:'add', data:data}).then(function(res){
+    if(!res || res.ok===false) throw new Error(res && res.error || 'Respons API tidak valid');
+    delete STATE.unsavedAdds[data.id];
+    if(!isRetry) toast('Kendaraan baru berhasil ditambahkan ke Google Sheets.');
+    return res;
+  }).catch(function(err){
+    STATE.unsavedAdds[data.id] = data;
+    if(!isRetry) toast('Kendaraan tampil di layar tapi GAGAL tersimpan ke Google Sheets: '+(err&&err.message||'tidak diketahui')+' — akan dicoba lagi otomatis.', 6000);
+    scheduleRender();
+  });
+}
+function retryUnsaved(){
+  if(STATE.pendingWrites>0) return false;
+  let started = false;
+  Object.keys(STATE.unsavedAdds).forEach(function(id){ started = true; persistAdd(STATE.unsavedAdds[id], true); });
+  Object.keys(STATE.unsaved).forEach(function(vid){
+    if(STATE.unsavedAdds[vid]) return;                // tunggu kendaraannya berhasil ditambahkan dulu
+    started = true; persistPatch(vid, Object.assign({}, STATE.unsaved[vid]), true);
+  });
+  return started;
+}
+// Tempelkan kembali perubahan lokal yang belum/tidak bisa tersimpan di atas data dari Sheet.
+function applyLocalOverlays(list){
+  const byId = {}; list.forEach(function(v){ byId[v.id] = v; });
+  Object.keys(STATE.unsavedAdds).forEach(function(id){
+    if(!byId[id]){ const d = Object.assign({}, STATE.unsavedAdds[id]); list.push(d); byId[id] = d; }
+  });
+  [STATE.unsaved, STATE.localOnly].forEach(function(map){
+    Object.keys(map).forEach(function(vid){ if(byId[vid]) Object.assign(byId[vid], map[vid]); });
+  });
+  return list;
+}
+// Kolom yang baru kita simpan tetapi TIDAK ADA di data Sheet = backend (Code.gs) lama tidak mengenalnya.
+function verifySavedKeys(list){
+  const byId = {}; list.forEach(function(v){ byId[v.id] = v; });
+  Object.keys(STATE.recentSaved).forEach(function(vid){
+    const sv = byId[vid], v = STATE.vehicles.find(function(x){ return x.id===vid; });
+    if(sv && v){
+      Object.keys(STATE.recentSaved[vid]).forEach(function(k){
+        if(!Object.prototype.hasOwnProperty.call(sv, k) && v[k]!==undefined && v[k]!==null && v[k]!==''){
+          STATE.localOnly[vid] = STATE.localOnly[vid]||{}; STATE.localOnly[vid][k] = v[k];
+          STATE.droppedKeys = STATE.droppedKeys||{}; STATE.droppedKeys[k] = true;
+        }
+      });
+    }
+    delete STATE.recentSaved[vid];
+  });
+}
+
 function saveField(vid, key, value){
   bulkSaveFields(vid, {[key]:value});
 }
@@ -2382,6 +2502,63 @@ function showSpkAlert(vid, mode, stageIdx){
   STATE.spkAlert = {vid:vid, mode:mode, stage: stageIdx!=null && STAGE_DEFS[stageIdx] ? STAGE_DEFS[stageIdx].title : ''};
 }
 
+// ---- AUTO-TUTUP POS YANG SUDAH SELESAI DIISI ----
+// Begitu sebuah pos berubah dari "belum selesai" menjadi benar-benar selesai & terisi (tanggal selesai
+// / approval QC / checklist lengkap), kartu pos itu menutup sendiri dan pos berikutnya (pos yang
+// sedang berjalan) otomatis terbuka. Pos yang sudah ditutup tetap bisa dibuka lagi dengan klik judulnya.
+const AUTO_CLOSE_DELAY_MS = 900;
+function stageDoneMap(v){
+  return STAGE_DEFS.map(function(s, i){
+    const st = stageState(i, v);
+    return st.finished && !st.skipped && stageFilled(i, v);
+  });
+}
+function autoAdvanceStages(vid, before){
+  if(STATE.openId!==vid) return;
+  const v = STATE.vehicles.find(function(x){ return x.id===vid; });
+  if(!v) return;
+  const after = stageDoneMap(v);
+  const newly = [];
+  after.forEach(function(d, i){ if(d && !before[i]) newly.push(i); });
+  if(!newly.length) return;
+  const run = function(retry){
+    if(STATE.openId!==vid) return;
+    const cur = STATE.vehicles.find(function(x){ return x.id===vid; });
+    if(!cur) return;
+    // Jangan menutup kartu saat user masih mengetik di dalamnya (tunggu sebentar).
+    const ae = document.activeElement;
+    if(!retry && ae && ae.closest && ae.matches && ae.matches('textarea, input[type="text"], input[type="number"], input[type="tel"]')){
+      const card = ae.closest('.stage-card');
+      if(card && newly.some(function(i){ return card.querySelector('[data-key="'+vid+':'+STAGE_DEFS[i].key+'"]'); })){
+        setTimeout(function(){ run(true); }, 2500); return;
+      }
+    }
+    if(!STATE.openStageKeys) STATE.openStageKeys = new Set();
+    let closed = null;
+    newly.forEach(function(i){
+      const key = vid+':'+STAGE_DEFS[i].key;
+      if(STATE.openStageKeys.has(key)){ STATE.openStageKeys.delete(key); closed = STAGE_DEFS[i].title; }
+    });
+    const sum = vehicleSummary(cur);
+    let nextTitle = null, nextKey = null;
+    if(!sum.allDone){
+      nextTitle = STAGE_DEFS[sum.currentIdx].title;
+      nextKey = vid+':'+STAGE_DEFS[sum.currentIdx].key;
+      if(closed) STATE.openStageKeys.add(nextKey);
+    }
+    if(!closed) return;
+    render();
+    toast('✓ '+closed+' selesai diisi'+(nextTitle?' — lanjut ke '+nextTitle:'')+'.');
+    if(nextKey){
+      setTimeout(function(){
+        const hd = document.querySelector('[data-action="toggle-stage"][data-key="'+nextKey+'"]');
+        if(hd && hd.scrollIntoView) hd.scrollIntoView({block:'nearest', behavior:'smooth'});
+      }, 80);
+    }
+  };
+  setTimeout(function(){ run(false); }, AUTO_CLOSE_DELAY_MS);
+}
+
 function bulkSaveFields(vid, patch){
   const v = STATE.vehicles.find(x=>x.id===vid);
   const blockedIdx = spkGateBlocksPatch(v, patch);
@@ -2390,14 +2567,13 @@ function bulkSaveFields(vid, patch){
     render();                                           // kembalikan isian ke nilai semula
     return;
   }
+  const stagesBefore = v ? stageDoneMap(v) : null;
   if(v) Object.assign(v, patch);
+  if(v && stagesBefore) autoAdvanceStages(vid, stagesBefore);
   scheduleRender();
   if(STATE.demoMode) return;
-  apiPost({action:'update', id:vid, patch}).then(res=>{
-    if(!res || res.ok===false) throw new Error(res && res.error || 'Respons API tidak valid');
-  }).catch(err=>{
-    toast('Gagal menyimpan ke Google Sheets: '+(err&&err.message||'tidak diketahui'));
-  });
+  mergePatchInto(STATE.unsaved, vid, patch);          // dianggap belum tersimpan sampai server menjawab sukses
+  persistPatch(vid, patch, false);
 }
 
 function nowLocalISOMinute(){
@@ -2456,12 +2632,7 @@ function addVehicle(data){
   STATE.showNewModal = false;
   STATE.openId = id;
   render();
-  apiPost({action:'add', data}).then(res=>{
-    if(!res || res.ok===false) throw new Error(res && res.error || 'Respons API tidak valid');
-    toast('Kendaraan baru berhasil ditambahkan ke Google Sheets.');
-  }).catch(err=>{
-    toast('Kendaraan tampil di layar tapi GAGAL tersimpan ke Google Sheets: '+(err&&err.message||'tidak diketahui'));
-  });
+  persistAdd(data, false);
 }
 
 /* =========================================================================
@@ -2476,11 +2647,20 @@ async function loadVehicles(){
   // belakang tiap kali polling ini jalan (tiap 8 detik) — makanya isian terasa "hilang
   // sendiri" walau sedang aktif mengetik. Sekarang cek berlaku untuk semua kontrol form.
   if(active && ['INPUT','TEXTAREA','SELECT'].includes(active.tagName)) return;
+  // Ada simpan yang masih berjalan -> JANGAN ambil data lama dari Sheet (akan menimpa isian baru).
+  if(STATE.pendingWrites>0) return;
+  // Ada simpan yang gagal sebelumnya -> coba kirim ulang dulu, sinkronisasi menyusul di putaran berikut.
+  if(retryUnsaved()) return;
   STATE.syncing = true;
+  const startedAt = Date.now();
   try{
     const res = await apiGet({action:'list'});
     if(!res || res.ok===false) throw new Error(res && res.error || 'Respons API tidak valid');
-    STATE.vehicles = res.vehicles || [];
+    // Jawaban ini diminta SEBELUM sebuah simpan selesai (atau ada simpan baru) -> datanya basi, buang.
+    if(STATE.pendingWrites>0 || STATE.lastWriteSettledAt >= startedAt) return;
+    const fresh = res.vehicles || [];
+    verifySavedKeys(fresh);
+    STATE.vehicles = applyLocalOverlays(fresh);
     // Deteksi backend (Code.gs) yang belum diperbarui: Apps Script lama tidak mengenal kolom
     // baru (mis. sumber_part dari Revisi v2.9/v3.6), jadi field itu tidak pernah tersimpan &
     // pilihan user "hilang lagi" setelah sinkron. listVehicles_ versi baru SELALU menyertakan
