@@ -877,7 +877,7 @@ const STATE = {
   vehicles:[], unsub:null,
   openId:null, openStageKeys:new Set(),
   showNewModal:false, spkAlert:null, showOverdue:false, overdueSA:'all', showInsLate:false, insSA:'all', insTab:'wait', insName:'all', showStop:false, stopSA:'all', showPart:false, partSumber:'all', showNoPanel:false, noPanelSA:'all', showSpkIns:null, spkOpen:true, showAllRows:false, leadtimeOpen:true,
-  search:'', filterStage:'all', filterCustomer:'all', periodMonth:'all', periodYear:'all', periodBasis:'awal',
+  search:'', filterStage:'all', filterCustomer:'all', filterSA:'all', periodMonth:'all', periodYear:'all', periodBasis:'awal',
   loginUserId:'', loginPassword:'', loginError:'', showPassword:false,
 };
 
@@ -1079,12 +1079,41 @@ function filteredVehicles(){
       if(STATE.filterStage!=='selesai' && (sum.allDone || STAGE_DEFS[sum.currentIdx].key!==STATE.filterStage)) return false;
     }
     if(STATE.filterCustomer!=='all' && v.tipe_customer!==STATE.filterCustomer) return false;
+    if(STATE.filterSA!=='all'){
+      const sa = String(v.petugas_sa||'').trim();
+      if(STATE.filterSA==='__none'){ if(sa) return false; }
+      else if(sa!==STATE.filterSA) return false;
+    }
     if(q){
-      const hay = [v.no_polisi,v.no_rangka,v.nama_pemilik,v.no_invoice,v.brand,v.model].map(x=>String(x||'').toLowerCase()).join(' ');
+      const hay = [v.no_polisi,v.no_rangka,v.nama_pemilik,v.no_invoice,v.brand,v.model,v.petugas_sa].map(x=>String(x||'').toLowerCase()).join(' ');
       if(!hay.includes(q)) return false;
     }
     return true;
   }).sort(function(a,b){ return createdTime(b) - createdTime(a); }); // terbaru di atas
+}
+
+/* Filter Service Advisor — pantau unit per SA. Jumlah di kurung = unit pada periode terpilih. */
+function saFilterOptions(){
+  const names = SA_LIST.slice();
+  periodVehicles().forEach(function(v){
+    const n = String(v.petugas_sa||'').trim();
+    if(n && names.indexOf(n)<0) names.push(n);   // SA di data lama yang tidak ada di daftar
+  });
+  if(STATE.filterSA!=='all' && STATE.filterSA!=='__none' && names.indexOf(STATE.filterSA)<0) names.push(STATE.filterSA);
+  return names;
+}
+function saFilterSelectHTML(){
+  const list = periodVehicles();
+  const cnt = {}; let none = 0;
+  list.forEach(function(v){ const n=String(v.petugas_sa||'').trim(); if(n) cnt[n]=(cnt[n]||0)+1; else none++; });
+  const opts = saFilterOptions().map(function(n){
+    return `<option value="${esc(n)}" ${STATE.filterSA===n?'selected':''}>${esc(n)} (${cnt[n]||0})</option>`;
+  }).join('');
+  return `<select id="filterSA" aria-label="Filter Service Advisor">
+          <option value="all" ${STATE.filterSA==='all'?'selected':''}>Semua SA</option>
+          ${opts}
+          <option value="__none" ${STATE.filterSA==='__none'?'selected':''}>Belum Ada SA (${none})</option>
+        </select>`;
 }
 
 function currentRoleLabel(){
@@ -1939,7 +1968,7 @@ function renderTable(list){
       <div class="toolbar">
         <div class="search-box">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
-          <input type="text" id="searchInput" placeholder="Cari no polisi / no rangka / nama pemilik…" value="${esc(STATE.search)}">
+          <input type="text" id="searchInput" placeholder="Cari polisi / rangka / SA…" value="${esc(STATE.search)}">
         </div>
         <select id="filterStage">
           <option value="all" ${STATE.filterStage==='all'?'selected':''}>Semua Tahap</option>
@@ -1950,6 +1979,7 @@ function renderTable(list){
           <option value="all" ${STATE.filterCustomer==='all'?'selected':''}>Semua Customer</option>
           ${CUSTOMER_TYPES.map(c=>`<option value="${c}" ${STATE.filterCustomer===c?'selected':''}>${c}</option>`).join('')}
         </select>
+        ${saFilterSelectHTML()}
       </div>
     </div>
     <div class="prog-legend" role="note" aria-label="Keterangan warna progress">
@@ -2985,6 +3015,7 @@ document.addEventListener('change', e=>{
   if(t.id==='periodBasis'){ STATE.periodBasis=t.value; render(); return; }
   if(t.id==='filterStage'){ STATE.filterStage=t.value; render(); return; }
   if(t.id==='filterCustomer'){ STATE.filterCustomer=t.value; render(); return; }
+  if(t.id==='filterSA'){ STATE.filterSA=t.value; render(); return; }
   if(t.id==='nvBrand'){
     const modelSel = document.getElementById('nvModel');
     const opts = BRAND_MODELS[t.value] || [];
