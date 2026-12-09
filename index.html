@@ -880,7 +880,7 @@ const STATE = {
   currentUser:null, role:null, userName:'',
   vehicles:[], unsub:null,
   openId:null, openStageKeys:new Set(),
-  showNewModal:false, spkAlert:null, showOverdue:false, overdueSA:'all', showInsLate:false, insSA:'all', insTab:'wait', insName:'all', showStop:false, stopSA:'all', showPart:false, partSumber:'all', showNoPanel:false, noPanelSA:'all', showSpkIns:null, spkOpen:true, showAllRows:false, leadtimeOpen:true,
+  showNewModal:false, spkAlert:null, missAlert:null, showOverdue:false, overdueSA:'all', showInsLate:false, insSA:'all', insTab:'wait', insName:'all', showStop:false, stopSA:'all', showPart:false, partSumber:'all', showNoPanel:false, noPanelSA:'all', showSpkIns:null, spkOpen:true, showAllRows:false, leadtimeOpen:true,
   search:'', filterStage:'all', filterCustomer:'all', filterSA:'all', periodMonth:'all', periodYear:'all', periodBasis:'awal',
   loginUserId:'', loginPassword:'', loginError:'', showPassword:false,
 };
@@ -2226,6 +2226,7 @@ function buildStageCard(stage, idx, v, computed, summary){
     <div class="stage-content">
       ${st.skipped?`<div class="skip-note">Tahap ini <b>tidak wajib diisi</b> — dilewati karena jenis pekerjaan <b>${esc(v.jenis_pekerjaan)}</b>. Kendaraan langsung lanjut ke tahap berikutnya dan tahap ini tidak dihitung sebagai belum diisi. Isi kolom di bawah hanya bila tahap ini ternyata tetap dikerjakan.</div>`:''}
       ${idx>0 && spkGate(v).blocked?`<div class="skip-note" style="border-color:var(--bad);color:var(--bad-ink);">🔒 Tahap ini <b>terkunci</b> sampai <b>Tanggal Terbit SPK</b> diisi di Pelaporan &amp; Intake.</div>`:''}
+      ${idx>0 && missedGate(v).blocked && idx>missedGate(v).idx?`<div class="skip-note" style="border-color:var(--bad);color:var(--bad-ink);">🔒 Tahap ini <b>terkunci</b> sampai tahap <b>${esc(missedGate(v).title)}</b> (merah) diisi.</div>`:''}
       ${canSendWA()?`<div class="wa-bar"><span>Kirim update proses <b>${esc(stage.title)}</b> ke customer (khusus Service Advisor)</span><button type="button" class="btn btn-sm" data-action="wa-stage" data-id="${esc(v.id)}" data-stage="${esc(stage.key)}">Kirim via WA</button></div>`:''}
       ${buildChecklistHTML(stage, v)}
       ${buildApprovalBar(stage, v)}
@@ -2281,6 +2282,7 @@ function renderDrawer(){
       </div>
       <div class="drawer-body">
         ${spkGate(v).blocked?`<div class="spk-lock-banner" role="alert"><b>⚠ Tanggal Terbit SPK belum terisi.</b> Status Lapor Asuransi sudah "${esc(v.status_lapor_asuransi)}", sehingga kendaraan ini tidak bisa lanjut ke proses berikutnya (tahap setelah Pelaporan &amp; Intake terkunci). <button type="button" class="btn btn-sm btn-accent" data-action="spk-alert-fill">Isi Tanggal Terbit SPK</button></div>`:''}
+        ${missedGate(v).blocked?`<div class="spk-lock-banner" role="alert"><b>⛔ Tahap ${esc(missedGate(v).title)} terlewati &amp; belum diisi.</b> Kendaraan ini tidak bisa lanjut ke proses berikutnya — tahap setelahnya terkunci sampai tahap tersebut diisi (${esc(stageRequirementText(STAGE_DEFS[missedGate(v).idx]))}). <button type="button" class="btn btn-sm btn-accent" data-action="miss-alert-open" data-id="${esc(v.id)}" data-idx="${missedGate(v).idx}">Buka Tahap ${esc(missedGate(v).title)}</button></div>`:''}
         ${STAGE_DEFS.map((s,i)=>buildStageCard(s,i,v,computed,summary)).join('')}
         <p class="readonly-note">Kolom di luar POS Anda (${esc(currentRoleLabel())}) tampil non-aktif. Hubungi Kepala Bengkel / Admin Head bila perlu mengisi bagian POS lain.</p>
       </div>
@@ -2338,7 +2340,7 @@ function doRender(){
   if(!STATE.role){
     root.innerHTML = renderGate();
   } else {
-    root.innerHTML = renderShell() + renderDrawer() + renderNewModal() + renderOverdueModal() + renderInsLateModal() + renderStopModal() + renderPartModal() + renderNoPanelModal() + renderSpkModal() + renderSpkAlertModal();
+    root.innerHTML = renderShell() + renderDrawer() + renderNewModal() + renderOverdueModal() + renderInsLateModal() + renderStopModal() + renderPartModal() + renderNoPanelModal() + renderSpkModal() + renderSpkAlertModal() + renderMissAlertModal();
   }
   if(oldDrawer){ const d = root.querySelector('.drawer'); if(d) d.scrollTop = drawerTop; }
   if(oldModal){ const m = root.querySelector('.modal-box'); if(m) m.scrollTop = modalTop; }
@@ -2538,6 +2540,81 @@ function showSpkAlert(vid, mode, stageIdx){
   STATE.spkAlert = {vid:vid, mode:mode, stage: stageIdx!=null && STAGE_DEFS[stageIdx] ? STAGE_DEFS[stageIdx].title : ''};
 }
 
+
+// ---- GERBANG TAHAP TERLEWATI (merah polos) ----
+// Tahap yang sudah "terlewati" (tahap sesudahnya sudah berisi data) tetapi datanya sendiri belum diisi
+// = MERAH POLOS (stageMissed). Kendaraan seperti ini TIDAK BISA lanjut: data tahap SESUDAH tahap merah
+// tidak bisa disimpan (semua role) sampai tahap merah itu diisi. Mengisi tahap merah / tahap sebelumnya,
+// mengisi Pelaporan & Intake (mis. mengubah Jenis Pekerjaan), dan mengosongkan nilai tetap boleh.
+// Tahap abu bergaris (dilewati sesuai Jenis Pekerjaan) TIDAK dihitung merah, jadi tidak mengunci.
+function firstMissedIdx(v){
+  for(let i=1;i<STAGE_DEFS.length;i++){ if(stageMissed(i, v)) return i; }
+  return -1;
+}
+function missedGate(v){
+  const i = v ? firstMissedIdx(v) : -1;
+  return i<0 ? {blocked:false} : {blocked:true, idx:i, title:STAGE_DEFS[i].title};
+}
+// Hasil: null (boleh) atau {missed, hit} = indeks tahap merah & indeks tahap yang coba diisi.
+// Dihitung dari kondisi SESUDAH patch, supaya melompati tahap (mengisi tahap berikutnya padahal
+// tahap sebelumnya kosong) langsung tertahan pada isian pertama.
+function missedGateBlocksPatch(v, patch){
+  if(!v) return null;
+  const after = Object.assign({}, v, patch);
+  const m = firstMissedIdx(after);
+  if(m<0) return null;
+  let hit = null;
+  Object.keys(patch).forEach(function(k){
+    const i = fieldStageIdx(k);
+    if(i!=null && i>m && hit==null && patch[k]!=null && patch[k]!=='' && patch[k]!==false) hit = i;
+  });
+  return hit==null ? null : {missed:m, hit:hit};
+}
+function stageRequirementText(stage){
+  function lbl(key){ const f=(stage.fields||[]).find(function(x){ return x.key===key; }); return f ? f.label : key; }
+  if(stage.key==='billing') return 'Tanggal Mulai Billing atau Status Bayar = Lunas';
+  if(stage.key==='produksi') return 'Tanggal Masuk / PKB';
+  let t = stage.finishField ? lbl(stage.finishField) : (stage.startField ? lbl(stage.startField) : '');
+  if(stage.checklist) t += ' (dan Checklist QC lengkap)';
+  return t;
+}
+function showMissAlert(vid, info){
+  STATE.missAlert = {vid:vid, missed:info.missed, hit:info.hit};
+}
+function openMissedStage(vid, idx){
+  STATE.openId = vid;
+  if(!STATE.openStageKeys) STATE.openStageKeys = new Set();
+  STATE.openStageKeys.add(vid+':'+STAGE_DEFS[idx].key);
+  render();
+  setTimeout(function(){
+    const hd = document.querySelector('[data-action="toggle-stage"][data-key="'+vid+':'+STAGE_DEFS[idx].key+'"]');
+    try{ if(hd && hd.scrollIntoView) hd.scrollIntoView({block:'start', behavior:'smooth'}); }catch(_){}
+  }, 80);
+}
+function renderMissAlertModal(){
+  const a = STATE.missAlert;
+  if(!a) return '';
+  const v = STATE.vehicles.find(x=>x.id===a.vid);
+  if(!v) return '';
+  const ms = STAGE_DEFS[a.missed], hs = STAGE_DEFS[a.hit];
+  return `
+  <div class="modal-mask" data-action="miss-alert-overlay" role="alertdialog" aria-modal="true" aria-labelledby="missAlertTitle">
+    <div class="modal-box" data-stop-close style="max-width:500px;border-top:5px solid var(--bad);">
+      <h2 id="missAlertTitle" style="color:var(--bad-ink);">⛔ Tahap Sebelumnya Belum Diisi</h2>
+      <p style="margin:0 0 8px;font-size:14px;line-height:1.5;">
+        Kendaraan <b>${esc(v.no_polisi||v.no_rangka||'—')}</b> terlewat di tahap <b>${esc(ms.title)}</b> (merah) — datanya belum diisi.
+        Data <b>${esc(hs.title)}</b> <b>tidak bisa disimpan</b> dan kendaraan <b>tidak bisa lanjut ke proses berikutnya</b> sebelum tahap tersebut diisi.
+      </p>
+      <p style="margin:0 0 8px;font-size:13.5px;line-height:1.5;"><b>Yang harus diisi:</b> ${esc(stageRequirementText(ms))}.</p>
+      <p style="margin:0 0 14px;font-size:12.5px;line-height:1.5;color:var(--ink-2);">Bila tahap ini memang tidak diperlukan untuk unit ini, ubah <b>Jenis Pekerjaan</b> di tahap Pelaporan &amp; Intake (mis. “Tanpa Pesan Sparepart” atau “Ganti / Pasang Part Saja”).</p>
+      <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+        <button type="button" class="btn btn-ghost" data-action="miss-alert-close">Mengerti</button>
+        <button type="button" class="btn btn-accent" data-action="miss-alert-open" data-id="${esc(v.id)}" data-idx="${a.missed}">Buka Tahap ${esc(ms.title)}</button>
+      </div>
+    </div>
+  </div>`;
+}
+
 // ---- AUTO-TUTUP POS YANG SUDAH SELESAI DIISI ----
 // Begitu sebuah pos berubah dari "belum selesai" menjadi benar-benar selesai & terisi (tanggal selesai
 // / approval QC / checklist lengkap), kartu pos itu menutup sendiri dan pos berikutnya (pos yang
@@ -2603,6 +2680,12 @@ function bulkSaveFields(vid, patch){
     render();                                           // kembalikan isian ke nilai semula
     return;
   }
+  const missInfo = missedGateBlocksPatch(v, patch);
+  if(missInfo){
+    showMissAlert(vid, missInfo);
+    render();                                           // kembalikan isian ke nilai semula
+    return;
+  }
   const stagesBefore = v ? stageDoneMap(v) : null;
   if(v) Object.assign(v, patch);
   if(v && stagesBefore) autoAdvanceStages(vid, stagesBefore);
@@ -2648,7 +2731,9 @@ function approveQcStage(stageKey, vid){
   patch[ap.kesimpulanField] = note;
   patch[ap.selesaiField] = nowLocalISOMinute();
   if(ap.serahField) patch[ap.serahField] = true;
+  const blockedApprove = !!(spkGateBlocksPatch(v, patch)!=null || missedGateBlocksPatch(v, patch));
   bulkSaveFields(vid, patch);
+  if(blockedApprove) return;                               // pop-up gerbang sudah tampil, jangan tampilkan toast sukses
   toast('Tahap "'+stage.title+'" disetujui oleh '+qcName+'.');
 }
 
@@ -2925,6 +3010,9 @@ document.addEventListener('click', e=>{
   if(e.target.closest('[data-action="toggle-rows"]')){ STATE.showAllRows = !STATE.showAllRows; render(); return; }
   if(e.target.closest('[data-action="toggle-leadtime"]')){ STATE.leadtimeOpen = STATE.leadtimeOpen===false; render(); return; }
 
+  if(e.target.closest('[data-action="miss-alert-close"]') || e.target.matches('[data-action="miss-alert-overlay"]')){ STATE.missAlert = null; render(); return; }
+  const missOpen = e.target.closest('[data-action="miss-alert-open"]');
+  if(missOpen){ STATE.missAlert = null; openMissedStage(missOpen.dataset.id, parseInt(missOpen.dataset.idx,10)); return; }
   if(e.target.closest('[data-action="spk-alert-close"]') || e.target.matches('[data-action="spk-alert-overlay"]')){ STATE.spkAlert = null; render(); return; }
   if(e.target.closest('[data-action="spk-alert-fill"]')){
     const vid = STATE.spkAlert ? STATE.spkAlert.vid : STATE.openId;
@@ -3069,6 +3157,7 @@ document.addEventListener('keydown', e=>{
   if(e.key==='Enter' && e.target.closest && e.target.closest('[data-action="open-part"]')){ e.preventDefault(); STATE.showPart = true; STATE.partSumber = 'all'; render(); return; }
   if(e.key==='Escape' && STATE.showSpkIns!=null){ STATE.showSpkIns = null; render(); return; }
   if(e.key==='Enter' && e.target.closest && e.target.closest('tr[data-action="open-spk-ins"]')){ e.preventDefault(); STATE.showSpkIns = e.target.closest('tr[data-action="open-spk-ins"]').dataset.name; render(); return; }
+  if(e.key==='Escape' && STATE.missAlert){ STATE.missAlert = null; render(); return; }
   if(e.key==='Escape' && STATE.spkAlert){ STATE.spkAlert = null; render(); return; }
   if(e.key==='Escape' && STATE.showNoPanel){ STATE.showNoPanel = false; render(); return; }
   if(e.key==='Enter' && e.target.closest && e.target.closest('[data-action="open-nopanel"]')){ e.preventDefault(); STATE.showNoPanel = true; STATE.noPanelSA = 'all'; render(); return; }
