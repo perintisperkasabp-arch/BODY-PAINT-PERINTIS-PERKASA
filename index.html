@@ -166,6 +166,7 @@
   .ins-split-row{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 8px;border-radius:8px;font-size:12px;font-weight:700;cursor:pointer;border:1px solid var(--line);}
   .ins-split-row b{font-family:var(--font-mono);font-size:14px;}
   .ins-split-row.wait{background:var(--bad-soft);color:var(--bad-ink);border-color:transparent;}
+  .ins-split-row.warn{background:var(--warn-soft);color:var(--warn-ink);border-color:transparent;}
   .ins-split-row.done{background:var(--surface-2);color:var(--ink-2);}
   .ins-split-row:hover{filter:brightness(.97);}
   .ins-tabs{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap;}
@@ -880,7 +881,7 @@ const STATE = {
   currentUser:null, role:null, userName:'',
   vehicles:[], unsub:null,
   openId:null, openStageKeys:new Set(),
-  showNewModal:false, spkAlert:null, missAlert:null, showOverdue:false, overdueSA:'all', showInsLate:false, insSA:'all', insTab:'wait', insName:'all', showStop:false, stopSA:'all', showPart:false, partSumber:'all', showNoPanel:false, noPanelSA:'all', showSpkIns:null, spkOpen:true, showAllRows:false, leadtimeOpen:true,
+  showNewModal:false, spkAlert:null, missAlert:null, showOverdue:false, overdueSA:'all', showInsLate:false, insSA:'all', insTab:'wait', insName:'all', showStop:false, stopSA:'all', showPart:false, partSumber:'all', partTab:'all', showNoPanel:false, noPanelSA:'all', showSpkIns:null, spkOpen:true, showAllRows:false, leadtimeOpen:true,
   search:'', filterStage:'all', filterCustomer:'all', filterSA:'all', periodMonth:'all', periodYear:'all', periodBasis:'awal',
   loginUserId:'', loginPassword:'', loginError:'', showPassword:false,
 };
@@ -1464,6 +1465,26 @@ function pendingPartOrders(v){
   return out;
 }
 
+// Kendaraan aktif yang pos Pengadaan Part-nya TERLEWAT: unit sudah lanjut ke proses berikutnya tetapi
+// pos ini belum terisi (merah polos) dan tidak ada pesanan part sama sekali (yang punya pesanan
+// tapi belum datang sudah masuk daftar "menunggu part datang"). Pos yang dilewati sesuai Jenis
+// Pekerjaan (abu bergaris) tidak ikut.
+function partMissedVehicles(list){
+  const out = [];
+  const today = todayISO();
+  list.forEach(function(v){
+    const sum = vehicleSummary(v);
+    if(sum.allDone) return;
+    if(!stageMissed(1, v)) return;
+    if(pendingPartOrders(v).length) return;
+    const m = v.tipe_customer==='Asuransi' ? v.tanggal_masuk_asuransi : v.tanggal_masuk_cash;
+    const d = m ? daysBetween(m, today) : null;
+    out.push({v:v, days: d==null ? null : Math.max(0, d), stage: sum.currentLabel});
+  });
+  out.sort(function(a,b){ return (b.days==null?-1:b.days) - (a.days==null?-1:a.days); });
+  return out;
+}
+
 function waitingPartVehicles(list){
   const out = [];
   list.forEach(function(v){
@@ -1534,30 +1555,39 @@ function renderNoPanelModal(){
 
 function renderPartModal(){
   if(!STATE.showPart) return '';
-  const all = waitingPartVehicles(periodVehicles());
+  const waitAll = waitingPartVehicles(periodVehicles());
+  const missAll = partMissedVehicles(periodVehicles());
+  const tab = (STATE.partTab==='wait' || STATE.partTab==='miss') ? STATE.partTab : 'all';
   const srcKey = function(it){ return it.main.sumber || '(belum dipilih)'; };
   const counts = {};
-  all.forEach(function(it){ const k = srcKey(it); counts[k] = (counts[k]||0)+1; });
+  waitAll.forEach(function(it){ const k = srcKey(it); counts[k] = (counts[k]||0)+1; });
   const srcNames = Object.keys(counts).sort();
-  const sel = STATE.partSumber && counts[STATE.partSumber] ? STATE.partSumber : 'all';
-  const items = sel==='all' ? all : all.filter(function(it){ return srcKey(it)===sel; });
-  const chips = ['<button type="button" class="od-chip '+(sel==='all'?'active':'')+'" data-action="part-filter" data-src="all">Semua sumber · '+all.length+'</button>']
+  const sel = tab==='wait' && STATE.partSumber && counts[STATE.partSumber] ? STATE.partSumber : 'all';
+  const waitItems = tab==='miss' ? [] : (sel==='all' ? waitAll : waitAll.filter(function(it){ return srcKey(it)===sel; }));
+  const missItems = tab==='wait' ? [] : missAll;
+  const tabBtn = function(key, label, n, cls){
+    return '<button type="button" class="ins-tab '+(tab===key?'active '+cls:'')+'" data-action="part-tab" data-tab="'+key+'">'+label+' · '+n+'</button>';
+  };
+  const tabs = '<div class="ins-tabs">'+tabBtn('all','Semua',waitAll.length+missAll.length,'done')+tabBtn('wait','⏳ Part belum datang',waitAll.length,'done')+tabBtn('miss','⚠ Pengadaan Part belum diisi',missAll.length,'wait')+'</div>';
+  const chips = tab==='wait' ? ('<div class="od-chips">'+['<button type="button" class="od-chip '+(sel==='all'?'active':'')+'" data-action="part-filter" data-src="all">Semua sumber · '+waitAll.length+'</button>']
     .concat(srcNames.map(function(n){
       return '<button type="button" class="od-chip '+(sel===n?'active':'')+'" data-action="part-filter" data-src="'+esc(n)+'">'+esc(n)+' · '+counts[n]+'</button>';
-    })).join('');
-  const avg = items.length ? items.reduce(function(a,it){ return a+it.main.days; },0)/items.length : null;
-  const longest = items.length ? items[0].main.days : null;
-  const lateEtd = items.filter(function(it){ return it.main.etdLeft!=null && it.main.etdLeft<0; }).length;
-  const rows = items.map(function(it, i){
+    })).join('')+'</div>') : '';
+  const avg = waitItems.length ? waitItems.reduce(function(a,it){ return a+it.main.days; },0)/waitItems.length : null;
+  const longest = waitItems.length ? waitItems[0].main.days : null;
+  const lateEtd = waitItems.filter(function(it){ return it.main.etdLeft!=null && it.main.etdLeft<0; }).length;
+  let n = 0;
+  const waitRows = waitItems.map(function(it){
     const v = it.v, m = it.main, sum = vehicleSummary(v);
     let etdTxt;
     if(!m.etd) etdTxt = '<span class="veh-sub">ETD belum diisi</span>';
     else if(m.etdLeft<0) etdTxt = '<div class="veh-sub" style="color:var(--bad);font-weight:700;">Lewat ETD '+Math.abs(m.etdLeft)+' hari</div>';
     else if(m.etdLeft===0) etdTxt = '<div class="veh-sub" style="color:var(--warn);font-weight:700;">ETD hari ini</div>';
     else etdTxt = '<div class="veh-sub">ETD '+m.etdLeft+' hari lagi</div>';
+    n++;
     return `
-    <tr data-action="open-vehicle" data-id="${esc(v.id)}">
-      <td class="mono">${i+1}</td>
+    <tr data-action="open-vehicle" data-id="${esc(v.id)}" data-stage="partman">
+      <td class="mono">${n}</td>
       <td class="mono veh-id">${esc(v.no_polisi||'—')}<div class="veh-sub">${esc(v.nama_pemilik||'—')}</div></td>
       <td><b>${esc(v.petugas_sa||'—')}</b><div class="veh-sub">${esc(sum.currentLabel)}</div></td>
       <td><b>${esc(m.sumber||'Sumber belum dipilih')}</b><div class="veh-sub">${esc(m.label)} · order ${fmtDate(m.order)}${it.others>0?' · +'+it.others+' order lain':''}</div></td>
@@ -1565,27 +1595,44 @@ function renderPartModal(){
       <td><span class="badge ${m.etdLeft!=null&&m.etdLeft<0?'badge-heavy':'badge-medium'}">${m.days} hari</span></td>
     </tr>`;
   }).join('');
+  const missRows = missItems.map(function(it){
+    const v = it.v;
+    n++;
+    return `
+    <tr data-action="open-vehicle" data-id="${esc(v.id)}" data-stage="partman">
+      <td class="mono">${n}</td>
+      <td class="mono veh-id">${esc(v.no_polisi||'—')}<div class="veh-sub">${esc(v.nama_pemilik||'—')}</div></td>
+      <td><b>${esc(v.petugas_sa||'—')}</b><div class="veh-sub">${esc(it.stage)}</div></td>
+      <td><b style="color:var(--bad-ink);">Belum ada data pengadaan part</b><div class="veh-sub">Tanggal Order &amp; Arrival Part kosong</div></td>
+      <td><div class="veh-sub" style="color:var(--bad);font-weight:700;">Terkunci — tidak bisa lanjut</div><div class="veh-sub">sampai Pengadaan Part diisi</div></td>
+      <td>${it.days==null?'<span class="veh-sub">—</span>':'<span class="badge badge-heavy">'+Math.round(it.days)+' hari di bengkel</span>'}</td>
+    </tr>`;
+  }).join('');
+  const rows = waitRows + missRows;
+  const sum1 = tab==='miss'
+    ? '<div><div class="k">Belum diisi</div><div class="n" style="color:var(--bad)">'+missItems.length+'</div></div><div><div class="k">Terlama di bengkel</div><div class="n">'+(missItems.length && missItems[0].days!=null ? Math.round(missItems[0].days)+' hr' : '—')+'</div></div>'
+    : '<div><div class="k">Menunggu datang</div><div class="n">'+waitItems.length+'</div></div><div><div class="k">Rata-rata leadtime</div><div class="n">'+(avg==null?'—':avg.toFixed(1)+' hr')+'</div></div><div><div class="k">Terlama</div><div class="n">'+(longest==null?'—':longest+' hr')+'</div></div><div><div class="k">Lewat ETD</div><div class="n" style="color:'+(lateEtd>0?'var(--bad)':'inherit')+'">'+lateEtd+'</div></div>'
+      + (tab==='all' ? '<div><div class="k">Belum diisi</div><div class="n" style="color:'+(missItems.length>0?'var(--bad)':'inherit')+'">'+missItems.length+'</div></div>' : '');
+  const intro = tab==='miss'
+    ? 'Unit sudah lanjut ke proses berikutnya tetapi pos <b>Pengadaan Part</b> belum diisi (tanpa Tanggal Order / Arrival) — tampil <b>merah</b> di progress bar dan <b>tidak bisa lanjut</b> sebelum diisi. Bila unit memang tidak pesan part, ubah Jenis Pekerjaan menjadi “Tanpa Pesan Sparepart”.'
+    : 'Pos <b>Pengadaan Part</b> belum selesai. <b>Part belum datang</b> = Tanggal Order terisi tapi Tanggal Arrival kosong (leadtime = lama menunggu sejak order). <b>Belum diisi</b> = unit sudah lanjut tetapi data part kosong.';
   return `
   <div class="modal-mask" data-action="close-part-overlay">
     <div class="modal-box wide" data-stop-close>
       <div class="od-head">
         <div>
-          <h2>Kendaraan Menunggu Part</h2>
-          <div class="sub">Part sudah dipesan tapi belum datang (order terisi, Tanggal Arrival kosong). Leadtime = lama menunggu sejak Tanggal Order. Urut dari yang paling lama. Klik baris untuk membuka detail.</div>
+          <h2>Pos Pengadaan Part Belum Selesai</h2>
+          <div class="sub">${intro} Urut dari yang paling lama. Klik baris untuk membuka detail (langsung ke pos Pengadaan Part).</div>
         </div>
         <button type="button" class="btn btn-ghost btn-sm" data-action="close-part">✕</button>
       </div>
-      <div class="pt-sum">
-        <div><div class="k">Menunggu</div><div class="n">${items.length}</div></div>
-        <div><div class="k">Rata-rata leadtime</div><div class="n">${avg==null?'—':avg.toFixed(1)+' hr'}</div></div>
-        <div><div class="k">Terlama</div><div class="n">${longest==null?'—':longest+' hr'}</div></div>
-        <div><div class="k">Lewat ETD</div><div class="n" style="color:${lateEtd>0?'var(--bad)':'inherit'}">${lateEtd}</div></div>
-      </div>
-      <div class="od-chips">${chips}</div>
+      ${tabs}
+      <div class="pt-sum">${sum1}</div>
+      ${chips}
       <div class="table-wrap">
         <table>
-          <thead><tr><th>No</th><th>No Polisi / Pemilik</th><th>SA / Tahap</th><th>Part</th><th>ETD</th><th>Leadtime</th></tr></thead>
-          <tbody>${rows || '<tr><td colspan="6"><div class="empty-state">Tidak ada kendaraan yang sedang menunggu part. 🎉</div></td></tr>'}</tbody>
+          <thead><tr><th>No</th><th>No Polisi / Pemilik</th><th>SA / Tahap</th><th>Part</th><th>ETD / Status</th><th>${tab==='miss'?'Lama di Bengkel':'Leadtime'}</th></tr></thead>
+          <tbody>${rows || '<tr><td colspan="6"><div class="empty-state">Tidak ada kendaraan dengan pos Pengadaan Part yang belum selesai. 🎉</div></td></tr>'}</tbody>
         </table>
       </div>
     </div>
@@ -1804,6 +1851,8 @@ function renderStatTiles(list){
   const insWait = insLateList.filter(function(it){ return !it.info.done; }).length;   // masih menunggu SPK
   const insDone = insLate - insWait;                                                  // SPK sudah terbit tapi lama
   const waitPart = waitingPartVehicles(list);
+  const missPart = partMissedVehicles(list);
+  const partTotal = waitPart.length + missPart.length;
   const waitPartAvg = waitPart.length ? waitPart.reduce(function(a,it){ return a+it.main.days; },0)/waitPart.length : null;
 
   return `
@@ -1842,11 +1891,15 @@ function renderStatTiles(list){
       <div class="sub">kendaraan overdue</div>
       <div class="hint-click">Klik untuk lihat daftar ›</div>
     </div>
-    <div class="stat-tile clickable" role="button" tabindex="0" data-action="open-part" title="Klik untuk melihat kendaraan yang sedang menunggu part beserta leadtime-nya">
+    <div class="stat-tile clickable" role="button" tabindex="0" data-action="open-part" data-tab="all" title="Klik untuk melihat kendaraan yang pos Pengadaan Part-nya belum selesai">
       <div class="label">Menunggu Part</div>
-      <div class="value mono" style="color:${waitPart.length>0?'var(--warn)':'inherit'}">${waitPart.length}</div>
-      <div class="sub">${waitPartAvg==null?'tidak ada yang menunggu':'rata-rata menunggu '+waitPartAvg.toFixed(1)+' hari'}</div>
-      <div class="hint-click">Klik untuk lihat daftar ›</div>
+      <div class="value mono" style="color:${missPart.length>0?'var(--bad)':(partTotal>0?'var(--warn)':'inherit')}">${partTotal}</div>
+      <div class="sub">${partTotal===0?'pos Pengadaan Part semua selesai':'pos Pengadaan Part belum selesai'}${waitPartAvg==null?'':' · rata-rata menunggu '+waitPartAvg.toFixed(1)+' hari'}</div>
+      <div class="ins-split">
+        <div class="ins-split-row warn" role="button" tabindex="0" data-action="open-part" data-tab="wait" title="Part sudah dipesan tetapi belum datang"><span>⏳ Part belum datang</span><b>${waitPart.length}</b></div>
+        <div class="ins-split-row ${missPart.length>0?'wait':'done'}" role="button" tabindex="0" data-action="open-part" data-tab="miss" title="Unit sudah lanjut tetapi pos Pengadaan Part belum diisi — tidak bisa lanjut ke proses berikutnya"><span>⚠ Pengadaan Part belum diisi</span><b>${missPart.length}</b></div>
+      </div>
+      <div class="hint-click"${missPart.length>0?' style="color:var(--bad);"':''}>Klik untuk lihat daftar ›</div>
     </div>
     <div class="stat-tile clickable" role="button" tabindex="0" data-action="open-ins" title="Klik untuk melihat kendaraan asuransi yang lapor asuransi-nya lebih dari ${BATAS_LEADTIME_LAPOR_HARI} hari">
       <div class="label">Lapor Asuransi &gt; ${BATAS_LEADTIME_LAPOR_HARI} Hari</div>
@@ -2975,7 +3028,10 @@ document.addEventListener('click', e=>{
   if(e.target.matches('[data-action="close-overdue-overlay"]')){ STATE.showOverdue = false; render(); return; }
   const saChip = e.target.closest('[data-action="overdue-filter-sa"]');
   if(saChip){ STATE.overdueSA = saChip.dataset.sa; render(); return; }
-  if(e.target.closest('[data-action="open-part"]')){ STATE.showPart = true; STATE.partSumber = 'all'; render(); return; }
+  const partOpen = e.target.closest('[data-action="open-part"]');
+  if(partOpen){ STATE.showPart = true; STATE.partSumber = 'all'; STATE.partTab = (partOpen.dataset.tab==='wait'||partOpen.dataset.tab==='miss') ? partOpen.dataset.tab : 'all'; render(); return; }
+  const partTabBtn = e.target.closest('[data-action="part-tab"]');
+  if(partTabBtn){ STATE.partTab = (partTabBtn.dataset.tab==='wait'||partTabBtn.dataset.tab==='miss') ? partTabBtn.dataset.tab : 'all'; STATE.partSumber = 'all'; render(); return; }
   if(e.target.closest('[data-action="close-part"]')){ STATE.showPart = false; render(); return; }
   if(e.target.matches('[data-action="close-part-overlay"]')){ STATE.showPart = false; render(); return; }
   const partChip = e.target.closest('[data-action="part-filter"]');
@@ -3039,6 +3095,7 @@ document.addEventListener('click', e=>{
       const sum = vehicleSummary(v);
       const idx = sum.allDone ? 0 : sum.currentIdx;
       STATE.openStageKeys.add(STATE.openId+':'+STAGE_DEFS[idx].key);
+      if(row.dataset.stage && STAGE_DEFS.some(function(s){ return s.key===row.dataset.stage; })) STATE.openStageKeys.add(STATE.openId+':'+row.dataset.stage);   // mis. langsung ke pos Pengadaan Part
       // Notifikasi pop-up untuk SA: unit asuransi belum ada Tanggal Terbit SPK.
       if(STATE.role==='sa' && spkGate(v).blocked) showSpkAlert(v.id, 'open', null);
     }
@@ -3154,7 +3211,7 @@ document.addEventListener('input', e=>{
 
 document.addEventListener('keydown', e=>{
   if(e.key==='Escape' && STATE.showPart){ STATE.showPart = false; render(); return; }
-  if(e.key==='Enter' && e.target.closest && e.target.closest('[data-action="open-part"]')){ e.preventDefault(); STATE.showPart = true; STATE.partSumber = 'all'; render(); return; }
+  if(e.key==='Enter' && e.target.closest && e.target.closest('[data-action="open-part"]')){ e.preventDefault(); const po = e.target.closest('[data-action="open-part"]'); STATE.showPart = true; STATE.partSumber = 'all'; STATE.partTab = (po.dataset.tab==='wait'||po.dataset.tab==='miss') ? po.dataset.tab : 'all'; render(); return; }
   if(e.key==='Escape' && STATE.showSpkIns!=null){ STATE.showSpkIns = null; render(); return; }
   if(e.key==='Enter' && e.target.closest && e.target.closest('tr[data-action="open-spk-ins"]')){ e.preventDefault(); STATE.showSpkIns = e.target.closest('tr[data-action="open-spk-ins"]').dataset.name; render(); return; }
   if(e.key==='Escape' && STATE.missAlert){ STATE.missAlert = null; render(); return; }
