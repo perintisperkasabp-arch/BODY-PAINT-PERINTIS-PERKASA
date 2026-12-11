@@ -575,7 +575,9 @@ const STAGE_DEFS = [
       {key:'sumber_part', label:'Sumber Part', type:'select', role:'partman', options:SUMBER_PART_LIST},
       {key:'tanggal_order_part', label:'Tanggal Order Part', type:'date', role:'partman'},
       {key:'etd', label:'Estimated Time of Departure (ETD)', type:'date', role:'partman'},
-      {key:'tanggal_part_arrival', label:'Tanggal Part Arrival (Aktual)', type:'date', role:'partman'},
+      {key:'tanggal_part_arrival', label:'Tanggal Part Arrival (Aktual)', type:'date', role:'partman',
+       hint:'Wajib diisi setelah tanggal ETD terlewati; sebelum itu boleh dikosongkan.',
+       warn:function(v){ return partArrivalOverdue(v) ? 'ETD sudah terlewati ('+fmtDate(v.perubahan_etd||v.etd)+') — Tanggal Arrival WAJIB diisi' : ''; }},
       {key:'perubahan_etd', label:'Perubahan Tanggal ETD', type:'date', role:'partman'},
       {key:'alasan_perubahan_etd', label:'Alasan Perubahan ETD', type:'textarea', role:'partman'},
       ...addSpkPartFields(1), ...addSpkPartFields(2), ...addSpkPartFields(3),
@@ -800,9 +802,27 @@ function stageState(idx, v){
 // Tahap dianggap BENAR-BENAR terisi hanya bila datanya sendiri ada (tanggal selesai / mulai /
 // lunas). Tahap yang hanya "dianggap lewat" karena tahap sesudahnya sudah berjalan, tapi
 // datanya sendiri kosong, ditandai MERAH (belum diisi / terlewati) — bukan hijau.
+// Tanggal Part Arrival (Aktual) baru WAJIB setelah ETD terlewati. ETD efektif = Perubahan ETD bila ada,
+// kalau tidak ETD awal. ETD hari ini / ke depan = belum wajib (kendaraan boleh lanjut tanpa arrival).
+// Order sudah terisi tetapi ETD belum diisi = tidak bisa dinilai -> tetap wajib (seperti sebelumnya).
+function partArrivalNotYetDue(v){
+  if(!v || !v.tanggal_order_part || v.tanggal_part_arrival) return false;
+  const etd = v.perubahan_etd || v.etd;
+  if(!etd) return false;
+  const left = daysBetween(todayISO(), etd);
+  return left!=null && left>=0;
+}
+function partArrivalOverdue(v){
+  if(!v || !v.tanggal_order_part || v.tanggal_part_arrival) return false;
+  const etd = v.perubahan_etd || v.etd;
+  if(!etd) return false;
+  const left = daysBetween(todayISO(), etd);
+  return left!=null && left<0;
+}
 function stageFilled(idx, v){
   const stage = STAGE_DEFS[idx];
   if(idx===0) return true;
+  if(stage.key==='partman' && partArrivalNotYetDue(v)) return true;   // arrival belum wajib: ETD belum terlewati
   if(stage.key==='billing') return v.status_bayar==='Lunas' || !!v.billing_mulai;
   if(stage.key==='produksi') return !!(v.tanggal_masuk_asuransi || v.tanggal_masuk_cash);   // unit Cash memakai Tanggal Masuk (Cash)
   if(stage.finishField){
@@ -1581,7 +1601,7 @@ function renderPartModal(){
     const v = it.v, m = it.main, sum = vehicleSummary(v);
     let etdTxt;
     if(!m.etd) etdTxt = '<span class="veh-sub">ETD belum diisi</span>';
-    else if(m.etdLeft<0) etdTxt = '<div class="veh-sub" style="color:var(--bad);font-weight:700;">Lewat ETD '+Math.abs(m.etdLeft)+' hari</div>';
+    else if(m.etdLeft<0) etdTxt = '<div class="veh-sub" style="color:var(--bad);font-weight:700;">Lewat ETD '+Math.abs(m.etdLeft)+' hari</div><div class="veh-sub" style="color:var(--bad);">Tanggal Arrival wajib diisi</div>';
     else if(m.etdLeft===0) etdTxt = '<div class="veh-sub" style="color:var(--warn);font-weight:700;">ETD hari ini</div>';
     else etdTxt = '<div class="veh-sub">ETD '+m.etdLeft+' hari lagi</div>';
     n++;
