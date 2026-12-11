@@ -901,7 +901,7 @@ const STATE = {
   currentUser:null, role:null, userName:'',
   vehicles:[], unsub:null,
   openId:null, openStageKeys:new Set(),
-  showNewModal:false, spkAlert:null, missAlert:null, showOverdue:false, overdueSA:'all', showInsLate:false, insSA:'all', insTab:'wait', insName:'all', showStop:false, stopSA:'all', showPart:false, partSumber:'all', partTab:'all', showNoPanel:false, noPanelSA:'all', showSpkIns:null, spkOpen:true, showAllRows:false, leadtimeOpen:true,
+  showNewModal:false, spkAlert:null, missAlert:null, showOverdue:false, overdueSA:'all', showInsLate:false, insSA:'all', insTab:'wait', insName:'all', showStop:false, stopSA:'all', showPart:false, partSumber:'all', partTab:'all', partSA:'all', showNoPanel:false, noPanelSA:'all', showSpkIns:null, spkOpen:true, showAllRows:false, leadtimeOpen:true,
   search:'', filterStage:'all', filterCustomer:'all', filterSA:'all', periodMonth:'all', periodYear:'all', periodBasis:'awal',
   loginUserId:'', loginPassword:'', loginError:'', showPassword:false,
 };
@@ -1575,8 +1575,24 @@ function renderNoPanelModal(){
 
 function renderPartModal(){
   if(!STATE.showPart) return '';
-  const waitAll = waitingPartVehicles(periodVehicles());
-  const missAll = partMissedVehicles(periodVehicles());
+  const waitUn = waitingPartVehicles(periodVehicles());
+  const missUn = partMissedVehicles(periodVehicles());
+  // Filter Service Advisor (chip jumlah dihitung dari semua tab, sebelum difilter)
+  const saKey = function(v){ return v.petugas_sa || '(belum ada SA)'; };
+  const saCounts = {};
+  waitUn.forEach(function(it){ const k = saKey(it.v); saCounts[k] = (saCounts[k]||0)+1; });
+  missUn.forEach(function(it){ const k = saKey(it.v); saCounts[k] = (saCounts[k]||0)+1; });
+  // Pilihan SA: semua nama SA dari daftar resmi (walau belum punya unit di daftar ini) + nama SA lain yang ada di data.
+  const saNames = SA_LIST.slice();
+  Object.keys(saCounts).forEach(function(k){ if(k!=='(belum ada SA)' && saNames.indexOf(k)<0) saNames.push(k); });
+  if(saCounts['(belum ada SA)']) saNames.push('(belum ada SA)');
+  const saSel = STATE.partSA && saNames.indexOf(STATE.partSA)>=0 ? STATE.partSA : 'all';
+  const waitAll = saSel==='all' ? waitUn : waitUn.filter(function(it){ return saKey(it.v)===saSel; });
+  const missAll = saSel==='all' ? missUn : missUn.filter(function(it){ return saKey(it.v)===saSel; });
+  const saChips = '<div class="od-chips" style="align-items:center;"><span class="od-chips-label">Petugas SA</span><select id="partSAFilter" aria-label="Pilih Petugas SA" style="width:auto;min-width:220px;">'
+    + '<option value="all"'+(saSel==='all'?' selected':'')+'>Semua SA ('+(waitUn.length+missUn.length)+')</option>'
+    + saNames.map(function(n){ return '<option value="'+esc(n)+'"'+(saSel===n?' selected':'')+'>'+esc(n)+' ('+(saCounts[n]||0)+')</option>'; }).join('')
+    + '</select></div>';
   const tab = (STATE.partTab==='wait' || STATE.partTab==='miss') ? STATE.partTab : 'all';
   const srcKey = function(it){ return it.main.sumber || '(belum dipilih)'; };
   const counts = {};
@@ -1647,6 +1663,7 @@ function renderPartModal(){
         <button type="button" class="btn btn-ghost btn-sm" data-action="close-part">✕</button>
       </div>
       ${tabs}
+      ${saChips}
       <div class="pt-sum">${sum1}</div>
       ${chips}
       <div class="table-wrap">
@@ -3049,7 +3066,9 @@ document.addEventListener('click', e=>{
   const saChip = e.target.closest('[data-action="overdue-filter-sa"]');
   if(saChip){ STATE.overdueSA = saChip.dataset.sa; render(); return; }
   const partOpen = e.target.closest('[data-action="open-part"]');
-  if(partOpen){ STATE.showPart = true; STATE.partSumber = 'all'; STATE.partTab = (partOpen.dataset.tab==='wait'||partOpen.dataset.tab==='miss') ? partOpen.dataset.tab : 'all'; render(); return; }
+  if(partOpen){ STATE.showPart = true; STATE.partSumber = 'all'; STATE.partSA = 'all'; STATE.partTab = (partOpen.dataset.tab==='wait'||partOpen.dataset.tab==='miss') ? partOpen.dataset.tab : 'all'; render(); return; }
+  const partSaChip = e.target.closest('[data-action="part-filter-sa"]');
+  if(partSaChip){ STATE.partSA = partSaChip.dataset.sa; STATE.partSumber = 'all'; render(); return; }
   const partTabBtn = e.target.closest('[data-action="part-tab"]');
   if(partTabBtn){ STATE.partTab = (partTabBtn.dataset.tab==='wait'||partTabBtn.dataset.tab==='miss') ? partTabBtn.dataset.tab : 'all'; STATE.partSumber = 'all'; render(); return; }
   if(e.target.closest('[data-action="close-part"]')){ STATE.showPart = false; render(); return; }
@@ -3187,6 +3206,7 @@ document.addEventListener('change', e=>{
   if(t.id==='filterStage'){ STATE.filterStage=t.value; render(); return; }
   if(t.id==='filterCustomer'){ STATE.filterCustomer=t.value; render(); return; }
   if(t.id==='filterSA'){ STATE.filterSA=t.value; render(); return; }
+  if(t.id==='partSAFilter'){ STATE.partSA=t.value; STATE.partSumber='all'; render(); return; }
   if(t.id==='nvBrand'){
     const modelSel = document.getElementById('nvModel');
     const opts = BRAND_MODELS[t.value] || [];
@@ -3231,7 +3251,7 @@ document.addEventListener('input', e=>{
 
 document.addEventListener('keydown', e=>{
   if(e.key==='Escape' && STATE.showPart){ STATE.showPart = false; render(); return; }
-  if(e.key==='Enter' && e.target.closest && e.target.closest('[data-action="open-part"]')){ e.preventDefault(); const po = e.target.closest('[data-action="open-part"]'); STATE.showPart = true; STATE.partSumber = 'all'; STATE.partTab = (po.dataset.tab==='wait'||po.dataset.tab==='miss') ? po.dataset.tab : 'all'; render(); return; }
+  if(e.key==='Enter' && e.target.closest && e.target.closest('[data-action="open-part"]')){ e.preventDefault(); const po = e.target.closest('[data-action="open-part"]'); STATE.showPart = true; STATE.partSumber = 'all'; STATE.partSA = 'all'; STATE.partTab = (po.dataset.tab==='wait'||po.dataset.tab==='miss') ? po.dataset.tab : 'all'; render(); return; }
   if(e.key==='Escape' && STATE.showSpkIns!=null){ STATE.showSpkIns = null; render(); return; }
   if(e.key==='Enter' && e.target.closest && e.target.closest('tr[data-action="open-spk-ins"]')){ e.preventDefault(); STATE.showSpkIns = e.target.closest('tr[data-action="open-spk-ins"]').dataset.name; render(); return; }
   if(e.key==='Escape' && STATE.missAlert){ STATE.missAlert = null; render(); return; }
